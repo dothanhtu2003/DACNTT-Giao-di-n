@@ -15,14 +15,14 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.patches import Patch
 
 from gui.compare_chart import METHODS, COLORS
-from gui.batch_panel import summary_sort_key, parameter_text
+from gui.batch_panel import COMMON_SCOPE, ALL_SCOPE, summary_sort_key, parameter_text, count_fraction
 from services.robustness import ATTACK_LABELS
 
 SCOPE_NOTES = {
-    'common': 'Ảnh có baseline hợp lệ ở cả PVD và DWT, theo từng payload.',
-    'all': 'Baseline hợp lệ riêng từng phương pháp; PVD/DWT có thể dùng tập ảnh đủ điều kiện khác nhau.',
+    'common': 'Ảnh mà cả hai phương pháp khôi phục đúng trước tác động ở cùng tải nhúng.',
+    'all': 'Trước tác động tính cả lượt trích xuất sai. Sau tác động chỉ xét ảnh đã khôi phục đúng trước đó.',
 }
-LIMIT_NOTE = 'Tỷ lệ chỉ áp dụng cho tập ảnh và cấu hình đã thử; thất bại baseline được báo riêng trong bảng chi tiết.'
+LIMIT_NOTE = 'Tỷ lệ là trung bình theo ảnh. Phân số cạnh cột ghi số lượt khôi phục đúng trên tổng lượt đã thử.'
 
 
 def number(value):
@@ -94,13 +94,15 @@ def prepare_charts(rows, result, filters, config=None):
             params = str(row['attack_parameter'])
         groups = groups_by_payload.setdefault(row['payload_bytes'], {})
         key = (row['attack'], params)
-        group = groups.setdefault(key, {'attack': row['attack'], 'label': attack_label(row['attack'], params), 'values': {}, 'images': {}})
+        group = groups.setdefault(key, {'attack': row['attack'], 'label': attack_label(row['attack'], params),
+                                       'values': {}, 'images': {}, 'cases': {}})
         if row['method'] in group['values']:
             raise ValueError('Có dòng tổng hợp trùng cấu hình; không tự gộp dữ liệu.')
         rate = row.get('image_success_mean')
         group['values'][row['method']] = (float(rate) * 100 if isinstance(rate, (int, float))
             and not isinstance(rate, bool) and math.isfinite(rate) and 0 <= rate <= 1 else None)
-        group['images'][row['method']] = row.get('eligible_images')
+        group['images'][row['method']] = count_fraction(row.get('eligible_images'), row.get('expected_images'))
+        group['cases'][row['method']] = count_fraction(row.get('success_cases'), row.get('completed_cases'))
     plots = []
     warning = '' if result.get('status') == 'completed' and not result.get('incomplete') else 'KẾT QUẢ CHƯA ĐẦY ĐỦ — ' + (
         'Đã hủy' if result.get('status') == 'cancelled' else str(result.get('status') or 'chưa xác định trạng thái'))
@@ -142,34 +144,34 @@ def chart_figure(plot, show_footer=True):
     for group in groups:
         counts = '; '.join(f'{m}: {group["images"].get(m) if group["images"].get(m) is not None else "NA"} ảnh' for m in methods)
         labels.append(wrapped(group['label'], label_width) + ('\n' + wrapped(counts, label_width) if varying_counts else ''))
-    title = f'Payload {plot["payload"]} byte: tỷ lệ khôi phục đúng toàn bộ packet (%)'
+    title = f'Tải nhúng {plot["payload"]} byte · Khôi phục đúng toàn bộ gói'
     notes = [f'Run ID: {plot["run_id"]}', 'Tập: ' + plot['scope_note'],
              'Tác động trong biểu đồ: ' + ', '.join(plot['attacks']),
              'Bộ lọc lúc mở: ' + '; '.join(f'{k}: {v}' for k, v in plot['filters'].items())]
     for method in methods:
         counts = {g['images'].get(method) for g in all_groups}
         notes.append(f'{method}, payload {plot["payload"]} byte: ' +
-                     (f'{next(iter(counts))} ảnh đủ điều kiện.' if len(counts) == 1 and None not in counts else 'Số ảnh đủ điều kiện ghi ở từng nhóm.'))
+                     (f'{next(iter(counts))} ảnh nguồn trong tập.' if len(counts) == 1 and None not in counts else 'Số ảnh trong tập ghi ở từng nhóm.'))
     if plot['seed_note']:
         notes.append(plot['seed_note'])
     if plot['warning']:
         notes.append(plot['warning'])
-    counts_note = '; '.join(f'{m}: {next(iter({g["images"].get(m) for g in all_groups})) if all_groups[0]["images"].get(m) is not None else "NA"} ảnh' for m in methods) if not varying_counts else 'Số ảnh đủ điều kiện ghi ở từng nhóm.'
-    header = wrapped('Đúng TB theo ảnh (%) · ' + ('Baseline chung PVD/DWT' if plot['scope'] == 'common' else 'Baseline hợp lệ riêng từng phương pháp')
-                     + ' · ' + counts_note, 105)
+    counts_note = (' · '.join(f'{m} {all_groups[0]["images"].get(m) or "NA"} ảnh' for m in methods)
+                   if not varying_counts else 'Số ảnh trong tập ghi ở từng nhóm.')
+    scope_label = COMMON_SCOPE if plot['scope'] == 'common' else ALL_SCOPE
+    header = wrapped(f'{scope_label} · {counts_note}\nNhãn cột ghi tỷ lệ đúng và số lượt đúng / tổng lượt đã thử.', 105)
     if plot['warning']:
         header += '\n' + plot['warning']
     zero_note = ''
     if zero_groups:
         entries = []
         for group in zero_groups:
-            counts = '; '.join(f'{m}: {group["images"].get(m) if group["images"].get(m) is not None else "NA"} ảnh' for m in methods)
-            entries.append(group['label'].replace('\n', ' ') + (f' ({counts})' if varying_counts else ''))
-        zero_note = ('Tất cả đều 0% — ' + '/'.join(methods) + f', {len(zero_groups)} cấu hình: '
-                     + '; '.join(entries) + '.\nChỉ rút gọn cách vẽ; bảng tổng hợp vẫn giữ đầy đủ từng cấu hình.\n')
-    footer = wrapped(zero_note + '\n'.join(notes) + '\n' + plot['limit_note'] + '\nKhông xác định: giá trị thiếu/NA; không phải 0%.', 120)
+            counts = ', '.join(f'{m} {group["cases"].get(m, "NA")}' for m in methods)
+            entries.append(group['label'].replace('\n', ' ') + f' ({counts})')
+        zero_note = 'Cấu hình có tỷ lệ 0% · ' + ' · '.join(entries) + '\n'
+    footer = wrapped(zero_note + ('\n'.join(notes) + '\n' + plot['limit_note'] if show_footer else ''), 120).strip()
     top_inches = .75 + .17 * (header.count('\n') + 1)
-    footer_inches = (.17 * (footer.count('\n') + 1) + .3) if show_footer else 0.45
+    footer_inches = .17 * (footer.count('\n') + 1) + .3 if footer else .45
     bottom_inches = footer_inches + .6 + .19 * max((label.count('\n') + 1 for label in labels), default=1)
     height = top_inches + 3.5 + bottom_inches
     fig = Figure(figsize=(max(10, len(groups) * 1.15), height), dpi=100, facecolor='white')
@@ -192,8 +194,13 @@ def chart_figure(plot, show_footer=True):
             if value is not None:
                 ax.bar(x, value, width=width * .9, color=color)
                 label = f'{value:.2f}'.rstrip('0').rstrip('.') + '%'
-                ax.annotate(label, (x, value), xytext=(0, -14 if value >= 95 else 5), textcoords='offset points',
-                            ha='center', va='top' if value >= 95 else 'bottom', fontsize=8, color='#1d2939')
+                cases = group['cases'].get(method)
+                if cases:
+                    label += f'\n{cases}'
+                inside = value >= 90
+                ax.annotate(label, (x, value), xytext=(0, -5 if inside else 4), textcoords='offset points',
+                            ha='center', va='top' if inside else 'bottom', fontsize=8,
+                            color='white' if inside else '#1d2939')
             else:
                 ax.annotate('Không xác định', (x, 0), xytext=(0, 8), textcoords='offset points',
                             ha='center', va='bottom', rotation=90, fontsize=8, color='#596579')
@@ -204,7 +211,7 @@ def chart_figure(plot, show_footer=True):
     ax.set_xticks(range(len(groups)), labels=labels, fontsize=9)
     ax.legend(handles=[Patch(facecolor=COLORS[METHODS.index(m)], label=m) for m in methods],
               loc='upper left', bbox_to_anchor=(0, -(bottom_inches - footer_inches - .4) / 3.5), ncols=len(methods), frameon=False)
-    if show_footer:
+    if footer:
         fig.text(.04, .18 / height, footer, ha='left', va='bottom', fontsize=9, color='#596579')
     return fig
 

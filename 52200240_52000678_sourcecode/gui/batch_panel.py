@@ -1,5 +1,6 @@
 """Dataset controls; queue polling and all widgets live on the Tk thread."""
 
+from collections import Counter
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import json
@@ -16,13 +17,13 @@ from services.robustness import ATTACK_LABELS, PARAMETER_HELP
 
 SUMMARY_COLUMNS = [
     ('method', 'Phương pháp'), ('payload_bytes', 'Payload (byte)'), ('attack', 'Tác động'),
-    ('attack_parameter', 'Tham số'), ('eligible_images', 'Ảnh'),
-    ('image_success_mean', 'Khôi phục đúng TB (%)'), ('image_ber_mean', 'BER trung bình'),
-    ('ber_na_cases', 'Ca BER NA'),
+    ('attack_parameter', 'Tham số'), ('eligible_images', 'Ảnh trong tập'),
+    ('success_cases', 'Lượt đúng / tổng'), ('image_success_mean', 'Tỷ lệ đúng'),
+    ('image_ber_mean', 'BER TB'), ('ber_na_cases', 'BER NA'),
 ]
 ALL = 'Tất cả'
-COMMON_SCOPE = 'Baseline chung PVD/DWT'
-ALL_SCOPE = 'Toàn bộ ảnh'
+COMMON_SCOPE = 'Ảnh cả PVD và DWT khôi phục đúng'
+ALL_SCOPE = 'Ảnh theo từng phương pháp'
 MISSING = 'Thiếu dữ liệu'
 
 
@@ -103,12 +104,18 @@ def parameter_text(raw):
         return str(raw)
 
 
+def count_fraction(numerator, denominator):
+    if type(numerator) is int and type(denominator) is int:
+        return f'{numerator}/{denominator}'
+    return MISSING
+
+
 def completed_caption(result):
-    """Count each source once; success requires every embedding baseline to pass."""
+    """Summarize each image, method and payload configuration once."""
     counts = result.get('counts', {})
     images, embeddings = counts.get('images'), counts.get('embeddings')
     baselines = result.get('baselines')
-    unknown = 'Hoàn tất: chưa đủ dữ liệu để đếm ảnh thành công/thất bại.'
+    unknown = 'Đã chạy xong. Chưa đủ dữ liệu để đếm các cấu hình trước tác động.'
     known = {'valid', 'capacity', 'embed_io_error', 'mismatch'}
     if (type(images) is not int or images <= 0 or type(embeddings) is not int
             or embeddings <= 0 or embeddings % images or not isinstance(baselines, list)
@@ -133,8 +140,13 @@ def completed_caption(result):
     if (len(groups) != images or len(expected_configs) != expected
             or any(len(group) != expected for group in groups.values())):
         return unknown
-    success = sum(all(b['baseline_status'] == 'valid' for b in group) for group in groups.values())
-    return f'Hoàn tất: {success} ảnh chạy thành công · {images - success} ảnh thất bại.'
+    totals = Counter(b['baseline_status'] for b in baselines)
+    caption = (f'Đã chạy xong · {images} ảnh, {embeddings} cấu hình ảnh × phương pháp × tải nhúng\n'
+               f'Trước tác động · {totals["valid"]} đúng · {totals["mismatch"]} sai')
+    for status, label in [('capacity', 'thiếu dung lượng'), ('embed_io_error', 'lỗi xử lý ảnh hoặc nhúng')]:
+        if totals[status]:
+            caption += f' · {totals[status]} {label}'
+    return caption
 
 
 def integer_list(text):
@@ -157,6 +169,12 @@ class BatchPanel(ttk.Frame):
         self.rowconfigure(6, weight=1)
         style = ttk.Style(self)
         style.configure('Batch.TButton', padding=(8, 4))
+        style.configure('Batch.Treeview', rowheight=28, background='white', fieldbackground='white',
+                        foreground='#1d2939')
+        style.configure('Batch.Treeview.Heading', background='#e8eff2', foreground='#1d2939',
+                        font=('Segoe UI', 10, 'bold'), padding=(5, 5))
+        style.map('Batch.Treeview', background=[('selected', '#176b78')],
+                  foreground=[('selected', 'white')])
         style.configure('Batch.Horizontal.TProgressbar', background='#176b78', troughcolor='#e4e7ec',
                         bordercolor='#c8d2d8', lightcolor='#176b78', darkcolor='#176b78')
         self.top_actions = ttk.Frame(self)
@@ -180,7 +198,7 @@ class BatchPanel(ttk.Frame):
         self.config_canvas.bind('<Configure>', lambda e: self.config_canvas.itemconfigure(config_window, width=e.width))
         self.source = tk.StringVar()
         config = default_config()
-        self.payloads = tk.StringVar(value=', '.join(str(l['value']) for l in config['payload_levels']))
+        self.payloads = tk.StringVar(value='128, 512, 1024, 1500')
         self.seeds = tk.StringVar(value=', '.join(str(s) for s in range(config['seed'], config['seed'] + 5)))
         source_row = ttk.Frame(self)
         source_row.grid(row=0, column=0, sticky='ew', pady=(0, 4))
@@ -221,19 +239,18 @@ class BatchPanel(ttk.Frame):
         self.progress_text = ttk.Label(self, wraplength=850)
         self.progress_text.grid(row=3, column=0, sticky='ew')
         self.progress_text.grid_remove()
-        self.common = tk.BooleanVar(value=True)
         self.filter_method = tk.StringVar(value=ALL)
         self.filter_payload = tk.StringVar(value=ALL)
-        self.filter_attack = tk.StringVar(value=ALL)
-        self.filter_scope = tk.StringVar(value=COMMON_SCOPE)
+        self.filter_attack = tk.StringVar(value=ATTACK_LABELS['none'])
+        self.filter_scope = tk.StringVar(value=ALL_SCOPE)
         filters = ttk.Frame(self)
         filters.grid(row=4, column=0, sticky='ew', pady=(6, 3))
         self.filters = {}
         for key, label, variable, values, width in [
             ('method', 'Phương pháp', self.filter_method, [ALL, 'PVD', 'DWT'], 8),
-            ('payload', 'Lọc payload', self.filter_payload, [ALL], 8),
-            ('attack', 'Tác động', self.filter_attack, [ALL], 19),
-            ('scope', 'Tập ảnh', self.filter_scope, [COMMON_SCOPE, ALL_SCOPE], 23),
+            ('payload', 'Tải nhúng', self.filter_payload, [ALL], 8),
+            ('attack', 'Tác động', self.filter_attack, [ALL, ATTACK_LABELS['none']], 17),
+            ('scope', 'Tập ảnh', self.filter_scope, [ALL_SCOPE, COMMON_SCOPE], 33),
         ]:
             ttk.Label(filters, text=label).pack(side='left', padx=(0, 3))
             combo = ttk.Combobox(filters, textvariable=variable, values=values, state='readonly', width=width)
@@ -246,7 +263,8 @@ class BatchPanel(ttk.Frame):
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
         self.table = ttk.Treeview(table_frame, columns=[k for k, _ in SUMMARY_COLUMNS], show='headings', height=3,
-                                  selectmode='browse')
+                                  selectmode='browse', style='Batch.Treeview')
+        self.table.tag_configure('stripe', background='#f3f7f9')
         for key, label in SUMMARY_COLUMNS:
             self.table.heading(key, text=label)
             self.table.column(key, stretch=False, anchor='w' if key in ('method', 'attack', 'attack_parameter') else 'e')
@@ -256,7 +274,10 @@ class BatchPanel(ttk.Frame):
         self.heading_font = Font(self, font=ttk.Style(self).lookup('Treeview.Heading', 'font'))
         vertical = ttk.Scrollbar(table_frame, command=self.table.yview)
         vertical.grid(row=0, column=1, sticky='ns')
-        self.table.configure(yscrollcommand=vertical.set)
+        self.horizontal = ttk.Scrollbar(table_frame, orient='horizontal', command=self.table.xview)
+        self.horizontal.grid(row=1, column=0, sticky='ew')
+        self.horizontal.grid_remove()
+        self.table.configure(yscrollcommand=vertical.set, xscrollcommand=self.horizontal.set)
         self.table.bind('<Configure>', self.resize_columns)
         self.legend = ttk.Label(self, wraplength=900)
         self.legend.grid(row=7, column=0, sticky='ew', pady=4)
@@ -269,8 +290,7 @@ class BatchPanel(ttk.Frame):
         self.open_button.pack(side='left', padx=8)
         self.row_count = ttk.Label(footer)
         self.row_count.pack(side='right')
-        self.filter_scope.trace_add('write', self.scope_changed)
-        for variable in (self.filter_method, self.filter_payload, self.filter_attack):
+        for variable in (self.filter_scope, self.filter_method, self.filter_payload, self.filter_attack):
             variable.trace_add('write', self.show_summary)
         self.set_config_expanded(False)
         self.show_summary()
@@ -328,24 +348,23 @@ class BatchPanel(ttk.Frame):
             self.config_container.grid_remove()
         self.toggle_button.configure(text='Cấu hình nâng cao ▴' if expanded else 'Cấu hình nâng cao ▾')
 
-    def scope_changed(self, *args):
-        self.common.set(self.filter_scope.get() == COMMON_SCOPE)
-        self.show_summary()
-
     def resize_columns(self, event):
-        # A single table fits the viewport, so the four identifiers never scroll away.
         minimums = [self.heading_font.measure(label) + 18 for _, label in SUMMARY_COLUMNS]
-        minimums[1] = max(minimums[1], 55)
-        minimums[2] = max(minimums[2], 165)
-        minimums[3] = max(minimums[3], 110)
-        minimums[6] = max(minimums[6], 100)
+        minimums[2] = max(minimums[2], self.body_font.measure('Thay đổi kích thước') + 18)
+        minimums[3] = max(minimums[3], self.body_font.measure('kernel_size=5') + 18)
+        minimums[7] = max(minimums[7], self.body_font.measure('0.000000') + 18)
         available = max(1, event.width - 4)
+        total_width = max(sum(minimums), available)
         extra = max(0, available - sum(minimums))
-        weights = [1, 1, 3, 3, 1, 1, 1, 1]
+        weights = [1, 1, 3, 2, 1, 2, 1, 1, 1]
         widths = [w + extra * weight // sum(weights) for w, weight in zip(minimums, weights)]
-        widths[-1] += available - sum(widths)
+        widths[-1] += total_width - sum(widths)
         for (key, _), width in zip(SUMMARY_COLUMNS, widths):
-            self.table.column(key, width=max(1, width), minwidth=max(1, width))
+            self.table.column(key, width=width, minwidth=width)
+        if total_width > available:
+            self.horizontal.grid()
+        else:
+            self.horizontal.grid_remove()
         self.refresh_cells()
 
     def short_text(self, text, key):
@@ -365,6 +384,10 @@ class BatchPanel(ttk.Frame):
                 value = self.short_text(ATTACK_LABELS.get(value, str(value)), key)
             elif key == 'attack_parameter':
                 value = self.short_text(parameter_text(value), key)
+            elif key == 'eligible_images':
+                value = count_fraction(value, row.get('expected_images'))
+            elif key == 'success_cases':
+                value = count_fraction(value, row.get('completed_cases'))
             else:
                 value = display_number(value, percent=key == 'image_success_mean')
             values.append(value)
@@ -539,16 +562,19 @@ class BatchPanel(ttk.Frame):
             self.row_count.configure(text='')
             return
         self.empty_hint.place_forget()
+        common = self.filter_scope.get() == COMMON_SCOPE
         self.scope_label.configure(text=(
-            'Ảnh nhúng thành công ở cả PVD/DWT, theo payload.' if self.common.get() else
-            'Ảnh nhúng thành công của từng phương pháp.'))
+            'Tập chung chỉ gồm ảnh mà cả hai phương pháp khôi phục đúng trước tác động ở cùng tải nhúng.'
+            if common else
+            'Trước tác động tính mọi ảnh đã thử trích xuất, kể cả ca sai. Sau tác động chỉ tính ảnh đã khôi phục đúng trước đó.'))
         self.legend.configure(text=
-            'Tỷ lệ khôi phục đúng được tính trung bình theo ảnh. BER là tỷ lệ lỗi bit (0–1). NA là không xác định.')
+            'Ảnh trong tập tính trên tổng ảnh nguồn. Lượt đúng / tổng tính trên các lượt đã thử. '
+            'Tỷ lệ đúng lấy trung bình theo ảnh. BER TB tính từ các lượt xác định được BER.')
         self.scope_label.grid()
         self.legend.grid()
         rows = sorted(enumerate(self.result.get('summary', [])), key=lambda item: summary_sort_key(item[1]))
         for index, row in rows:
-            if (row['scope'] == 'common') != self.common.get():
+            if (row['scope'] == 'common') != common:
                 continue
             if self.filter_method.get() != ALL and row.get('method') != self.filter_method.get():
                 continue
@@ -558,7 +584,8 @@ class BatchPanel(ttk.Frame):
                 continue
             iid = str(index)
             self.row_data[iid] = row
-            self.table.insert('', 'end', iid=iid, values=self.row_values(row))
+            self.table.insert('', 'end', iid=iid, values=self.row_values(row),
+                              tags=('stripe',) if len(self.row_data) % 2 == 0 else ())
         if selected and selected[0] in self.row_data:
             self.table.selection_set(selected[0])
         count = len(self.row_data)

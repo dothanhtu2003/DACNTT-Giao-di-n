@@ -108,9 +108,12 @@ def aggregate(rows, baselines, image_ids, config, common=False):
                 valid_ber = sum(map(len, bers))
                 image_bers = [mean(values) for values in bers if values]
                 successes = sum(r['extract_success'] for r in cases)
+                eligible_images = len(shared) if common else counts['valid']
+                if not common and attack['name'] == 'none':
+                    eligible_images += counts['mismatch']
                 output.append({'scope': 'common' if common else 'all', 'method': method,
                     'payload_bytes': payload, 'attack': attack['name'], 'attack_parameter': parameter,
-                    'expected_images': len(image_ids), 'eligible_images': len(shared) if common else counts['valid'],
+                    'expected_images': len(image_ids), 'eligible_images': eligible_images,
                     'baseline_valid': counts['valid'], 'baseline_capacity': counts['capacity'],
                     'baseline_embed_io_error': counts['embed_io_error'], 'baseline_mismatch': counts['mismatch'],
                     'baseline_unprocessed': len(image_ids) - sum(counts.values()),
@@ -200,26 +203,28 @@ def run_batch(image_paths, config=None, cancel=None, progress=None):
                 except Exception as exc:
                     base['error'] = f'{type(exc).__name__}: {exc}'
                 baselines.append(base)
+                if base['baseline_status'] in ('valid', 'mismatch'):
+                    rows.append({**{k: base[k] for k in ('image_id', 'image_name', 'method', 'payload_bytes')},
+                                 'attack': 'none', 'attack_parameter': '{}', 'seed': None, **assessment})
+                report(path.name)
                 if base['baseline_status'] == 'valid':
                     for attack, seed in attack_cases(config):
                         if stopped():
                             break
+                        if attack['name'] == 'none':
+                            continue
                         row = {k: base[k] for k in ('image_id', 'image_name', 'method', 'payload_bytes')}
                         row.update(attack=attack['name'], attack_parameter=json.dumps(attack['parameters'], sort_keys=True, separators=(',', ':')),
                                    seed=seed, extract_success=False, ber_after_attack=None, error_type='', notes='')
                         try:
-                            if attack['name'] == 'none':
-                                row.update(assessment)
-                            else:
-                                attacked = apply_attack(output.copy(), attack['name'], attack['parameters'], seed=seed)
-                                row.update(assess_extraction(engine, attacked, expected))
-                                del attacked
+                            attacked = apply_attack(output.copy(), attack['name'], attack['parameters'], seed=seed)
+                            row.update(assess_extraction(engine, attacked, expected))
+                            del attacked
                         except Exception as exc:
                             row.update(error_type=type(exc).__name__, notes=str(exc))
                         rows.append(row)
                         report(path.name)
                 output = expected = None
-                report(path.name)
         image = None
     summary = aggregate(rows, baselines, list(range(len(paths))), config)
     summary += aggregate(rows, baselines, list(range(len(paths))), config, common=True)
