@@ -4,7 +4,6 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import json
 import os
-from pathlib import Path
 from queue import Queue, Empty, Full
 from threading import Event
 import tkinter as tk
@@ -13,25 +12,53 @@ from tkinter.font import Font
 
 from experiments.batch_runner import scan_directory, batch_config, planned_counts
 from experiments.experiment_config import default_config
-from services.robustness import ATTACK_LABELS
-
-PARAMETER_HINTS = {
-    'quality': 'Chất lượng: 1–100', 'sigma': 'Sigma ≥ 0',
-    'amount': 'Tỷ lệ: 0–1', 'kernel_size': 'Cạnh lọc lẻ: 1–51',
-    'delta': 'Mức tăng sáng', 'alpha': 'Hệ số ≥ 0',
-    'scale': 'Tỷ lệ: 0 < s ≤ 4', 'fraction': 'Phần giữ lại: 0 < f ≤ 1',
-}
+from services.robustness import ATTACK_LABELS, PARAMETER_HELP
 
 SUMMARY_COLUMNS = [
-    ('method', 'PP'), ('payload_bytes', 'Byte'), ('attack', 'Tác động'),
+    ('method', 'Phương pháp'), ('payload_bytes', 'Payload (byte)'), ('attack', 'Tác động'),
     ('attack_parameter', 'Tham số'), ('eligible_images', 'Ảnh'),
-    ('image_success_mean', 'Đúng TB (%)'), ('image_ber_mean', 'BER TB'),
+    ('image_success_mean', 'Khôi phục đúng TB (%)'), ('image_ber_mean', 'BER trung bình'),
     ('ber_na_cases', 'Ca BER NA'),
 ]
 ALL = 'Tất cả'
 COMMON_SCOPE = 'Baseline chung PVD/DWT'
 ALL_SCOPE = 'Toàn bộ ảnh'
 MISSING = 'Thiếu dữ liệu'
+
+
+def _bind_parameter_hint(entry, text):
+    timer = tip = None
+
+    def show():
+        nonlocal timer, tip
+        timer = None
+        if not entry.winfo_viewable():
+            return
+        tip = tk.Toplevel(entry)
+        tip.overrideredirect(True)
+        x = entry.winfo_rootx()
+        y = entry.winfo_rooty() + entry.winfo_height() + 4
+        tip.geometry(f'+{x}+{y}')
+        tk.Label(tip, text=text, background='#fff7df', foreground='#1d2939',
+                 relief='solid', borderwidth=1, padx=7, pady=4).pack()
+
+    def hide(event):
+        nonlocal timer, tip
+        if timer is not None:
+            entry.after_cancel(timer)
+            timer = None
+        if tip is not None:
+            tip.destroy()
+            tip = None
+
+    def schedule(event):
+        nonlocal timer
+        hide(event)
+        timer = entry.after(400, show)
+
+    entry.bind('<Enter>', schedule)
+    for sequence in ('<Leave>', '<ButtonPress>', '<Unmap>', '<Destroy>'):
+        entry.bind(sequence, hide)
 
 
 def numeric_key(value):
@@ -56,13 +83,13 @@ def summary_sort_key(row):
             name, levels, {'PVD': 0, 'DWT': 1}.get(row.get('method'), 2))
 
 
-def display_number(value, percent=False, sd=False):
+def display_number(value, percent=False):
     if value is None or value == 'NA':
         return 'NA'
     if value == MISSING:
         return MISSING
-    if percent or sd:
-        return f'{value * 100:.3f}'.replace('.', ',') + ' điểm phần trăm' if sd else f'{value * 100:.2f}%'
+    if percent:
+        return f'{value * 100:.2f}%'
     return f'{value:.6f}' if isinstance(value, float) else str(value)
 
 
@@ -74,35 +101,6 @@ def parameter_text(raw):
         return ', '.join(f'{k}={v}' for k, v in parameters.items()) or '—'
     except (ValueError, AttributeError):
         return str(raw)
-
-
-def detail_text(row, result):
-    labels = [
-        ('method', 'Phương pháp'), ('payload_bytes', 'Payload (byte)'),
-        ('expected_images', 'Tổng số ảnh dự kiến'), ('eligible_images', 'Ảnh đủ điều kiện trong tập chọn'),
-        ('baseline_valid', 'Baseline hợp lệ'), ('baseline_capacity', 'Baseline không đủ dung lượng'),
-        ('baseline_embed_io_error', 'Baseline lỗi nhúng/lưu/đọc'), ('baseline_mismatch', 'Baseline không khớp'),
-        ('baseline_unprocessed', 'Baseline chưa xử lý'), ('completed_cases', 'Ca hoàn tất'),
-        ('success_cases', 'Ca khôi phục đúng toàn bộ packet'), ('pooled_success_rate', 'Tỷ lệ đúng gộp'),
-        ('image_success_mean', 'Tỷ lệ đúng TB theo ảnh'), ('image_success_std', 'SD mẫu giữa các ảnh'),
-        ('image_ber_mean', 'BER TB theo ảnh (0–1)'), ('ber_valid_cases', 'Ca BER hợp lệ'),
-        ('ber_na_cases', 'Ca BER không xác định'), ('ber_contributing_images', 'Ảnh góp BER'),
-        ('ber_no_valid_images', 'Ảnh đã thử nhưng không có BER hợp lệ'),
-    ]
-    lines = ['Tập ảnh: ' + (COMMON_SCOPE if row.get('scope') == 'common' else
-                           ALL_SCOPE if row.get('scope') == 'all' else MISSING),
-             'Tác động: ' + ATTACK_LABELS.get(row.get('attack'), str(row.get('attack', MISSING))),
-             'Tham số đầy đủ: ' + str(row.get('attack_parameter', MISSING)), '']
-    for key, title in labels:
-        lines.append(title + ': ' + display_number(row.get(key, MISSING),
-            percent=key in ('pooled_success_rate', 'image_success_mean'), sd=key == 'image_success_std'))
-    lines += ['', 'Các số lượng baseline đếm trên TOÀN TẬP DỰ KIẾN, kể cả khi chọn tập common.',
-              'NA: Không xác định; không phải 0 hoặc 1. SD dưới 2 ảnh là NA.',
-              'SD = 0 không tự chứng minh độ ổn định tổng quát hoặc nguyên nhân do seed.',
-              'Tỷ lệ đúng toàn bộ packet là chỉ số chính. BER chỉ trên ca đủ điều kiện; đọc cùng số ca BER NA.',
-              '', 'Trạng thái lần chạy: ' + str(result.get('status', MISSING)),
-              'Thư mục kết quả: ' + str(result.get('output_dir', MISSING))]
-    return '\n'.join(lines)
 
 
 def completed_caption(result):
@@ -155,7 +153,6 @@ class BatchPanel(ttk.Frame):
         self.cancel_event = None
         self.active = False
         self.row_data = {}
-        self.config_expanded = True
         self.columnconfigure(0, weight=1)
         self.rowconfigure(6, weight=1)
         style = ttk.Style(self)
@@ -163,73 +160,67 @@ class BatchPanel(ttk.Frame):
         style.configure('Batch.Horizontal.TProgressbar', background='#176b78', troughcolor='#e4e7ec',
                         bordercolor='#c8d2d8', lightcolor='#176b78', darkcolor='#176b78')
         self.top_actions = ttk.Frame(self)
-        self.top_actions.grid(row=0, column=0, sticky='ew', pady=(0, 4))
-        self.toggle_button = ttk.Button(self.top_actions, text='Thu gọn cấu hình ▴',
+        self.top_actions.grid(row=1, column=0, sticky='ew', pady=(0, 4))
+        self.toggle_button = ttk.Button(self.top_actions, text='Cấu hình nâng cao ▾',
                                         command=self.toggle_config, style='Batch.TButton')
-        self.toggle_button.pack(side='left', padx=(0, 8))
-        self.config_container = ttk.Frame(self, height=250)
-        self.config_container.grid(row=1, column=0, sticky='ew')
+        self.config_container = ttk.Frame(self)
+        self.config_container.grid(row=2, column=0, sticky='ew')
         self.config_container.grid_propagate(False)
         self.config_container.columnconfigure(0, weight=1)
         self.config_container.rowconfigure(0, weight=1)
         self.config_canvas = tk.Canvas(self.config_container, background='#f4f6f8', highlightthickness=0)
         self.config_canvas.grid(row=0, column=0, sticky='nsew')
-        config_scroll = ttk.Scrollbar(self.config_container, command=self.config_canvas.yview)
-        config_scroll.grid(row=0, column=1, sticky='ns')
+        self.config_scroll = ttk.Scrollbar(self.config_container, command=self.config_canvas.yview)
+        self.config_scroll.grid(row=0, column=1, sticky='ns')
         cfg = ttk.Frame(self.config_canvas)
+        self.config_content = cfg
         config_window = self.config_canvas.create_window((0, 0), window=cfg, anchor='nw')
-        self.config_canvas.configure(yscrollcommand=config_scroll.set)
-        cfg.bind('<Configure>', lambda e: self.config_canvas.configure(scrollregion=self.config_canvas.bbox('all')))
+        self.config_canvas.configure(yscrollcommand=self.config_scroll.set)
+        cfg.bind('<Configure>', self.fit_config)
         self.config_canvas.bind('<Configure>', lambda e: self.config_canvas.itemconfigure(config_window, width=e.width))
         self.source = tk.StringVar()
-        self.destination = tk.StringVar(value=str(Path(__file__).resolve().parents[1] / 'experiments' / 'batch_results'))
-        self.export_details = tk.BooleanVar(value=False)
         config = default_config()
         self.payloads = tk.StringVar(value=', '.join(str(l['value']) for l in config['payload_levels']))
         self.seeds = tk.StringVar(value=', '.join(str(s) for s in range(config['seed'], config['seed'] + 5)))
-        for title, variable, command in [('Thư mục ảnh', self.source, self.choose_source),
-                                         ('Thư mục đầu ra', self.destination, self.choose_destination)]:
-            row = ttk.Frame(cfg)
-            row.pack(fill='x', pady=2)
-            ttk.Button(row, text=title, command=command).pack(side='left')
-            ttk.Entry(row, textvariable=variable).pack(side='left', fill='x', expand=True, padx=6)
-        ttk.Checkbutton(cfg, text='Lưu tệp chi tiết (các ca, baseline và ảnh stego)',
-                        variable=self.export_details).pack(anchor='w', pady=(2, 4))
-        self.notice = ttk.Label(cfg, wraplength=850, text='Ảnh PNG/BMP trong thư mục đã chọn.')
-        self.notice.pack(fill='x')
-        for title, variable in [('Payload (byte)', self.payloads), ('Seed nhiễu', self.seeds)]:
-            row = ttk.Frame(cfg)
-            row.pack(fill='x', pady=2)
-            ttk.Label(row, text=title, width=18).pack(side='left')
-            ttk.Entry(row, textvariable=variable).pack(side='left', fill='x', expand=True)
-        ttk.Label(cfg, text='Các mức cách nhau bằng dấu phẩy · Luôn có mẫu không tác động.').pack(anchor='w')
+        source_row = ttk.Frame(self)
+        source_row.grid(row=0, column=0, sticky='ew', pady=(0, 4))
+        ttk.Button(source_row, text='Chọn thư mục ảnh', command=self.choose_source).pack(side='left')
+        ttk.Entry(source_row, textvariable=self.source).pack(side='left', fill='x', expand=True, padx=(6, 0))
         self.attacks = {}
         grid = ttk.Frame(cfg)
-        grid.pack(fill='x')
-        for index, (name, label) in enumerate(ATTACK_LABELS.items()):
-            if name == 'none':
-                continue
+        grid.pack(anchor='w', pady=(2, 4))
+        attack_labels = [(name, label) for name, label in ATTACK_LABELS.items() if name != 'none']
+        rows_per_column = (len(attack_labels) + 1) // 2
+        for index, (name, label) in enumerate(attack_labels):
             levels = [a['parameters'] for a in config['attacks'] if a['name'] == name]
             key = next(iter(levels[0]))
             enabled = tk.BooleanVar(value=True)
             values = tk.StringVar(value=', '.join(str(l[key]) for l in levels))
-            row = index - 1
-            ttk.Checkbutton(grid, text=label, variable=enabled).grid(row=row, column=0, sticky='w')
-            ttk.Entry(grid, textvariable=values, width=23).grid(row=row, column=1, sticky='ew', padx=6)
-            ttk.Label(grid, text=PARAMETER_HINTS[key]).grid(row=row, column=2, sticky='w')
+            group, row = divmod(index, rows_per_column)
+            column = group * 2
+            ttk.Checkbutton(grid, text=label, variable=enabled).grid(row=row, column=column, sticky='w', pady=1)
+            entry = ttk.Entry(grid, textvariable=values, width=13)
+            entry.grid(row=row, column=column + 1, padx=(6, 20 if group == 0 else 0))
+            _bind_parameter_hint(entry, PARAMETER_HELP[key])
             self.attacks[name] = (key, enabled, values)
-        grid.columnconfigure(1, weight=1)
-        self.plan = ttk.Label(cfg, text='Chọn thư mục ảnh để bắt đầu.', wraplength=850)
-        self.plan.pack(fill='x', pady=5)
+        inputs = ttk.Frame(cfg)
+        inputs.pack(anchor='w', pady=2)
+        for title, variable, width in [('Payload (byte)', self.payloads, 22), ('Danh sách seed', self.seeds, 48)]:
+            ttk.Label(inputs, text=title).pack(side='left', padx=(0, 6))
+            ttk.Entry(inputs, textvariable=variable, width=width).pack(side='left', padx=(0, 16))
+        ttk.Label(cfg, text='Các giá trị cách nhau bằng dấu phẩy. Luôn có mẫu không tác động.').pack(anchor='w')
+        self.plan = ttk.Label(cfg, wraplength=850)
         actions = self.top_actions
-        self.run_button = ttk.Button(actions, text='Chạy Bộ ảnh', command=self.start, style='Batch.TButton')
+        self.run_button = ttk.Button(actions, text='Chạy thử nghiệm', command=self.start, style='Batch.TButton')
         self.run_button.pack(side='left')
         self.cancel_button = ttk.Button(actions, text='Hủy', command=self.cancel, state='disabled', style='Batch.TButton')
-        self.cancel_button.pack(side='left', padx=8)
+        self.cancel_button.pack(side='left', padx=(8, 0))
         self.progress = ttk.Progressbar(actions, style='Batch.Horizontal.TProgressbar', mode='determinate')
         self.progress.pack(side='left', fill='x', expand=True, padx=(12, 0))
-        self.progress_text = ttk.Label(self, text='Chưa chạy.', wraplength=850)
+        self.toggle_button.pack(side='left', padx=(8, 0))
+        self.progress_text = ttk.Label(self, wraplength=850)
         self.progress_text.grid(row=3, column=0, sticky='ew')
+        self.progress_text.grid_remove()
         self.common = tk.BooleanVar(value=True)
         self.filter_method = tk.StringVar(value=ALL)
         self.filter_payload = tk.StringVar(value=ALL)
@@ -239,10 +230,10 @@ class BatchPanel(ttk.Frame):
         filters.grid(row=4, column=0, sticky='ew', pady=(6, 3))
         self.filters = {}
         for key, label, variable, values, width in [
-            ('method', 'PP:', self.filter_method, [ALL, 'PVD', 'DWT'], 8),
-            ('payload', 'Byte:', self.filter_payload, [ALL], 8),
-            ('attack', 'Tác động:', self.filter_attack, [ALL], 19),
-            ('scope', 'Tập:', self.filter_scope, [COMMON_SCOPE, ALL_SCOPE], 23),
+            ('method', 'Phương pháp', self.filter_method, [ALL, 'PVD', 'DWT'], 8),
+            ('payload', 'Lọc payload', self.filter_payload, [ALL], 8),
+            ('attack', 'Tác động', self.filter_attack, [ALL], 19),
+            ('scope', 'Tập ảnh', self.filter_scope, [COMMON_SCOPE, ALL_SCOPE], 23),
         ]:
             ttk.Label(filters, text=label).pack(side='left', padx=(0, 3))
             combo = ttk.Combobox(filters, textvariable=variable, values=values, state='readonly', width=width)
@@ -260,34 +251,31 @@ class BatchPanel(ttk.Frame):
             self.table.heading(key, text=label)
             self.table.column(key, stretch=False, anchor='w' if key in ('method', 'attack', 'attack_parameter') else 'e')
         self.table.grid(row=0, column=0, sticky='nsew')
+        self.empty_hint = ttk.Label(table_frame, text='Chọn thư mục ảnh PNG/BMP và bấm Chạy thử nghiệm để xem kết quả.')
         self.body_font = Font(self, font=ttk.Style(self).lookup('Treeview', 'font'))
         self.heading_font = Font(self, font=ttk.Style(self).lookup('Treeview.Heading', 'font'))
         vertical = ttk.Scrollbar(table_frame, command=self.table.yview)
         vertical.grid(row=0, column=1, sticky='ns')
         self.table.configure(yscrollcommand=vertical.set)
         self.table.bind('<Configure>', self.resize_columns)
-        self.table.bind('<<TreeviewSelect>>', self.selection_changed)
-        self.table.bind('<Double-1>', self.show_detail)
-        self.legend = ttk.Label(self, wraplength=900, text=
-            'Đúng TB: khôi phục packet TB theo ảnh · BER TB: 0–1 · NA: không xác định')
+        self.legend = ttk.Label(self, wraplength=900)
         self.legend.grid(row=7, column=0, sticky='ew', pady=4)
         footer = ttk.Frame(self)
         footer.grid(row=8, column=0, sticky='ew')
-        self.detail_button = ttk.Button(footer, text='Xem chi tiết', command=self.show_detail, state='disabled', style='Batch.TButton')
-        self.detail_button.pack(side='left')
         self.chart_button = ttk.Button(footer, text='Xem biểu đồ', command=self.show_chart,
                                         state='disabled', style='Batch.TButton')
-        self.chart_button.pack(side='left', padx=(8, 0))
+        self.chart_button.pack(side='left')
         self.open_button = ttk.Button(footer, text='Mở thư mục kết quả', command=self.open_output, state='disabled', style='Batch.TButton')
         self.open_button.pack(side='left', padx=8)
-        self.row_count = ttk.Label(footer, text='Chưa có kết quả.')
+        self.row_count = ttk.Label(footer)
         self.row_count.pack(side='right')
         self.filter_scope.trace_add('write', self.scope_changed)
         for variable in (self.filter_method, self.filter_payload, self.filter_attack):
             variable.trace_add('write', self.show_summary)
+        self.set_config_expanded(False)
         self.show_summary()
         self.bind('<Configure>', self.fit_layout)
-        for variable in (self.source, self.destination, self.payloads, self.seeds):
+        for variable in (self.source, self.payloads, self.seeds):
             variable.trace_add('write', self.changed)
         for _, enabled, values in self.attacks.values():
             enabled.trace_add('write', self.changed)
@@ -296,16 +284,14 @@ class BatchPanel(ttk.Frame):
     def changed(self, *args):
         self.version += 1
         self.result = None
-        self.table.delete(*self.table.get_children())
         self.open_button.configure(state='disabled')
-        self.row_data = {}
-        self.detail_button.configure(state='disabled')
-        self.chart_button.configure(state='disabled')
-        self.row_count.configure(text='Chưa có kết quả cho cấu hình này.')
-        self.plan.configure(text='Cấu hình sẽ được kiểm tra khi chạy.')
+        self.show_summary()
+        self.plan.pack_forget()
         self.progress.configure(value=0)
-        self.progress_text.configure(text='Đang chạy cấu hình đã chụp; lựa chọn mới chưa có kết quả.'
-                                      if self.active else 'Cấu hình đã đổi; chưa có kết quả.')
+        if self.active:
+            self.progress_text.configure(text='Đang chạy cấu hình đã chụp; lựa chọn mới chưa có kết quả.')
+        else:
+            self.progress_text.grid_remove()
 
     def fit_layout(self, event):
         if event.widget != self:
@@ -313,11 +299,21 @@ class BatchPanel(ttk.Frame):
         self.legend.configure(wraplength=max(100, event.width - 4))
         self.scope_label.configure(wraplength=max(100, event.width - 4))
         self.progress_text.configure(wraplength=max(100, event.width - 4))
-        fixed = sum(max(w.winfo_reqheight() for w in self.grid_slaves(row=row))
-                    for row in (0, 3, 4, 5, 7, 8)) + 32
-        height = min(250, max(70, event.height - fixed - 80))
-        if int(self.config_container.cget('height')) != height:
-            self.config_container.configure(height=height)
+        self.fit_config()
+
+    def fit_config(self, event=None):
+        if not self.config_expanded:
+            return
+        content_height = self.config_content.winfo_reqheight()
+        fixed = sum(widget.winfo_reqheight() for row in (0, 1, 3, 4, 5, 7, 8)
+                    for widget in self.grid_slaves(row=row)) + 32
+        height = min(content_height, max(70, self.winfo_height() - fixed - 80))
+        self.config_container.configure(height=height)
+        self.config_canvas.configure(scrollregion=(0, 0, self.config_canvas.winfo_width(), content_height))
+        if height < content_height:
+            self.config_scroll.grid()
+        else:
+            self.config_scroll.grid_remove()
 
     def toggle_config(self):
         self.set_config_expanded(not self.config_expanded)
@@ -326,9 +322,11 @@ class BatchPanel(ttk.Frame):
         self.config_expanded = expanded
         if expanded:
             self.config_container.grid()
+            self.config_canvas.yview_moveto(0)
+            self.fit_config()
         else:
             self.config_container.grid_remove()
-        self.toggle_button.configure(text='Thu gọn cấu hình ▴' if expanded else 'Mở cấu hình ▾')
+        self.toggle_button.configure(text='Cấu hình nâng cao ▴' if expanded else 'Cấu hình nâng cao ▾')
 
     def scope_changed(self, *args):
         self.common.set(self.filter_scope.get() == COMMON_SCOPE)
@@ -377,34 +375,6 @@ class BatchPanel(ttk.Frame):
             if iid in self.row_data:
                 self.table.item(iid, values=self.row_values(self.row_data[iid]))
 
-    def selection_changed(self, event=None):
-        self.detail_button.configure(state='normal' if self.table.selection() else 'disabled')
-
-    def show_detail(self, event=None):
-        selection = self.table.selection()
-        if not selection or not self.result:
-            return None
-        row = self.row_data[selection[0]]
-        window = tk.Toplevel(self)
-        window.title('Chi tiết nhóm thực nghiệm')
-        window.geometry(f'740x650+{max(0, self.app.winfo_rootx() + 80)}+{max(0, self.app.winfo_rooty() + 20)}')
-        window.minsize(480, 360)
-        window.bind('<Escape>', lambda event: window.destroy())
-        frame = ttk.Frame(window, padding=12)
-        frame.pack(fill='both', expand=True)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        text = tk.Text(frame, wrap='word', font=('Segoe UI', 10), padx=10, pady=8)
-        vertical = ttk.Scrollbar(frame, command=text.yview)
-        text.configure(yscrollcommand=vertical.set)
-        text.grid(row=0, column=0, sticky='nsew')
-        vertical.grid(row=0, column=1, sticky='ns')
-        text.insert('1.0', detail_text(row, self.result))
-        text.configure(state='disabled')
-        window.detail_text = text
-        window.detail_scroll = vertical
-        return window
-
     def show_chart(self):
         if not self.result or not self.row_data:
             return None
@@ -420,14 +390,8 @@ class BatchPanel(ttk.Frame):
             self.source.set(folder)
             self.inspect()
 
-    def choose_destination(self):
-        folder = filedialog.askdirectory(parent=self)
-        if folder:
-            self.destination.set(folder)
-
     def capture_config(self):
         config = default_config()
-        config['export_details'] = self.export_details.get()
         config['payload_levels'] = [{'kind': 'bytes', 'value': v} for v in integer_list(self.payloads.get())]
         config['seeds'] = integer_list(self.seeds.get())
         config['attacks'] = []
@@ -444,17 +408,14 @@ class BatchPanel(ttk.Frame):
             entries = scan_directory(self.source.get())
             self.entries = entries
             config = self.capture_config()
-            if not self.destination.get().strip():
-                raise ValueError('Cần thư mục đầu ra.')
             paths = [e['path'] for e in entries if e['status'] == 'ready']
             if not paths:
                 raise ValueError('Không có ảnh PNG/BMP đọc được trong thư mục đã chọn.')
             counts = planned_counts(len(paths), config)
-            self.notice.configure(text=f'{len(paths)} ảnh hợp lệ · {len(entries) - len(paths)} file bị loại' +
-                (' · Nên dùng ít nhất 10 ảnh.' if len(paths) < 10 else ''))
-            self.plan.configure(text=f'{counts["images"]} ảnh × 2 phương pháp: {counts["embeddings"]} cấu hình nhúng; '
-                f'tối đa {counts["cases"]} ca (gồm baseline).')
-            return paths, config, str(Path(self.destination.get()).resolve())
+            self.plan.configure(text=f'{len(paths)} ảnh hợp lệ · {len(entries) - len(paths)} tệp bị loại · '
+                f'{counts["embeddings"]} cấu hình nhúng · tối đa {counts["cases"]} ca.')
+            self.plan.pack(fill='x', pady=(4, 0))
+            return paths, config
         except (OSError, ValueError) as exc:
             self.compare.show_error(str(exc))
             return None
@@ -469,18 +430,20 @@ class BatchPanel(ttk.Frame):
         captured = self.inspect()
         if captured is None:
             return
-        paths, config, destination = captured
+        paths, config = captured
         self.changed()
         # Keep the validated plan visible after clearing the previous result.
         counts = planned_counts(len(paths), config)
-        self.plan.configure(text=f'{len(paths)} ảnh; {counts["embeddings"]} cấu hình nhúng; {counts["cases"]} ca dự kiến.')
+        self.plan.pack(fill='x', pady=(4, 0))
         token, compare_token = self.version, self.compare.version
         self.cancel_event = Event()
         event = self.cancel_event
         queue = Queue(maxsize=1)
         self.active = True
+        self.empty_hint.place_forget()
         self.progress.configure(value=0, maximum=counts['cases'])
         self.progress_text.configure(text='Đang chạy; kết quả chưa đầy đủ.')
+        self.progress_text.grid()
         service = self.app.service
         def report(value):
             try:
@@ -509,7 +472,7 @@ class BatchPanel(ttk.Frame):
             self.update_busy()
             if token != self.version or compare_token != self.compare.version:
                 self.progress_text.configure(text='Cấu hình cũ đã hoàn tất; lựa chọn hiện tại chưa có kết quả.')
-                self.app.set_status('Bộ ảnh cấu hình cũ hoàn tất; bỏ hiển thị. File được giữ tại thư mục đã chọn.')
+                self.app.set_status('Bộ ảnh cấu hình cũ hoàn tất; bỏ hiển thị. Kết quả đã được lưu.')
                 return
             self.present_result(result)
         def failed(exc):
@@ -519,7 +482,7 @@ class BatchPanel(ttk.Frame):
                 self.progress_text.configure(text='Cấu hình cũ bị lỗi; lựa chọn hiện tại chưa có kết quả.')
                 return
             self.progress_text.configure(text='Lỗi lần chạy; đầu ra có thể chưa đầy đủ: ' + str(exc))
-        self.app.run_job(lambda: service.run_batch(paths, destination, deepcopy(config), event, report), completed, failed)
+        self.app.run_job(lambda: service.run_batch(paths, deepcopy(config), event, report), completed, failed)
         self.update_busy()
         self.after(80, poll)
 
@@ -542,6 +505,7 @@ class BatchPanel(ttk.Frame):
         else:
             caption = f'Lỗi lần chạy ({status or MISSING}); đầu ra có thể chưa đầy đủ: {completed}/{total} ca.'
         self.progress_text.configure(text=caption + (' ' + result['history_warning'] if result.get('history_warning') else ''))
+        self.progress_text.grid()
         self.open_button.configure(state='normal' if result.get('output_dir') else 'disabled')
         self.set_filter_options()
         self.show_summary()
@@ -566,14 +530,22 @@ class BatchPanel(ttk.Frame):
         selected = self.table.selection()
         self.table.delete(*self.table.get_children())
         self.row_data = {}
+        if not self.result:
+            self.scope_label.grid_remove()
+            self.legend.grid_remove()
+            if not self.active:
+                self.empty_hint.place(in_=self.table, relx=0.5, rely=0.5, anchor='center')
+            self.chart_button.configure(state='disabled')
+            self.row_count.configure(text='')
+            return
+        self.empty_hint.place_forget()
         self.scope_label.configure(text=(
             'Ảnh nhúng thành công ở cả PVD/DWT, theo payload.' if self.common.get() else
             'Ảnh nhúng thành công của từng phương pháp.'))
-        if not self.result:
-            self.chart_button.configure(state='disabled')
-            self.row_count.configure(text='Chưa có kết quả.')
-            self.selection_changed()
-            return
+        self.legend.configure(text=
+            'Tỷ lệ khôi phục đúng được tính trung bình theo ảnh. BER là tỷ lệ lỗi bit (0–1). NA là không xác định.')
+        self.scope_label.grid()
+        self.legend.grid()
         rows = sorted(enumerate(self.result.get('summary', [])), key=lambda item: summary_sort_key(item[1]))
         for index, row in rows:
             if (row['scope'] == 'common') != self.common.get():
@@ -592,7 +564,6 @@ class BatchPanel(ttk.Frame):
         count = len(self.row_data)
         self.chart_button.configure(state='normal' if count else 'disabled')
         self.row_count.configure(text=f'Đang xem {count} dòng.' if count else '0 dòng — không có dòng phù hợp.')
-        self.selection_changed()
 
     def open_output(self):
         if self.result:

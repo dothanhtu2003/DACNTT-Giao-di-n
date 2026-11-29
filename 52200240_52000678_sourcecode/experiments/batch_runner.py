@@ -24,6 +24,9 @@ from experiments.robustness_runner import public_payload
 from services.robustness import NOISE, validate_configuration
 
 
+BATCH_OUTPUT_ROOT = Path(__file__).resolve().parent / 'batch_results'
+
+
 def scan_directory(folder):
     """Inspect direct files one at a time, including unsupported entries."""
     entries = []
@@ -66,7 +69,6 @@ def batch_config(config=None):
             attacks.append(item)
     config['attacks'] = attacks
     config['seed_policy'] = 'listed seed directly for noise only; shared across methods/images/payloads'
-    config['export_details'] = bool(config.get('export_details', True))
     return config
 
 
@@ -130,18 +132,15 @@ def _csv(path, rows, columns):
         writer.writerows({k: 'NA' if r.get(k) is None else r.get(k) for k in columns} for r in rows)
 
 
-def run_batch(image_paths, output_root, config=None, cancel=None, progress=None):
+def run_batch(image_paths, config=None, cancel=None, progress=None):
     from services.stego_service import engine_for
     config = batch_config(config)
     paths = sorted(set(Path(p).resolve() for p in image_paths), key=str)
     if not paths:
         raise ValueError('Không có ảnh nguồn PNG/BMP.')
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid4().hex
-    folder = Path(output_root).resolve() / run_id
-    export_details = config['export_details']
+    folder = BATCH_OUTPUT_ROOT / run_id
     folder.mkdir(parents=True, exist_ok=False)
-    if export_details:
-        (folder / 'stego').mkdir()
     counts = planned_counts(len(paths), config)
     rows, baselines, images = [], [], []
     stopped = lambda: cancel is not None and cancel.is_set()
@@ -178,9 +177,8 @@ def run_batch(image_paths, output_root, config=None, cancel=None, progress=None)
                 byte_count = level['value']
                 base = {'image_id': index, 'image_name': path.name, 'method': method,
                         'payload_bytes': byte_count, 'baseline_status': 'embed_io_error',
-                        'stego_path': '', 'error': '', 'capacity_bits': None}
+                        'error': '', 'capacity_bits': None}
                 output = expected = None
-                temporary_stego = None
                 try:
                     if load_error:
                         raise load_error
@@ -192,34 +190,21 @@ def run_batch(image_paths, output_root, config=None, cancel=None, progress=None)
                     else:
                         expected = packet_to_bits(build_packet(public_payload(byte_count)))
                         output = engine.embed(image, expected)
-                        if export_details:
-                            relative = f'stego/{index}_{method}_{byte_count}.png'
-                            stego_file = folder / relative
-                            base['stego_path'] = relative
-                        else:
-                            handle = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
-                            temporary_stego = Path(handle.name)
-                            handle.close()
-                            stego_file = temporary_stego
-                        save_stego(output, stego_file)
-                        output = load_image(stego_file)
+                        with tempfile.TemporaryDirectory() as temporary_dir:
+                            stego_file = Path(temporary_dir) / 'stego.png'
+                            save_stego(output, stego_file)
+                            output = load_image(stego_file)
                         assessment = assess_extraction(engine, output, expected)
                         base.update(baseline_status='valid' if assessment['extract_success'] else 'mismatch',
                                     error=assessment['notes'])
                 except Exception as exc:
                     base['error'] = f'{type(exc).__name__}: {exc}'
-                finally:
-                    if temporary_stego is not None:
-                        try:
-                            temporary_stego.unlink(missing_ok=True)
-                        except OSError:
-                            pass
                 baselines.append(base)
                 if base['baseline_status'] == 'valid':
                     for attack, seed in attack_cases(config):
                         if stopped():
                             break
-                        row = {k: base[k] for k in ('image_id', 'image_name', 'method', 'payload_bytes', 'stego_path')}
+                        row = {k: base[k] for k in ('image_id', 'image_name', 'method', 'payload_bytes')}
                         row.update(attack=attack['name'], attack_parameter=json.dumps(attack['parameters'], sort_keys=True, separators=(',', ':')),
                                    seed=seed, extract_success=False, ber_after_attack=None, error_type='', notes='')
                         try:
@@ -245,27 +230,5 @@ def run_batch(image_paths, output_root, config=None, cancel=None, progress=None)
                 'platform': platform.platform(), **{n: version(n) for n in ('numpy', 'Pillow', 'PyWavelets', 'scikit-image', 'opencv-python')}}}
     _csv(folder / 'summary.csv', summary, list(summary[0]))
     (folder / 'config.json').write_text(json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    if export_details:
-        _csv(folder / 'cases.csv', rows, ['image_id', 'image_name', 'method', 'payload_bytes', 'stego_path',
-             'attack', 'attack_parameter', 'seed', 'extract_success', 'ber_after_attack', 'error_type', 'notes'])
-        _csv(folder / 'baselines.csv', baselines, ['image_id', 'image_name', 'method', 'payload_bytes', 'baseline_status', 'capacity_bits', 'stego_path', 'error'])
-    lines = ['# Kết quả Bộ ảnh', '', f'Trạng thái: {status}; chưa đầy đủ: {snapshot["incomplete"]}.',
-             f'Đã hoàn tất {len(rows)}/{counts["cases"]} ca dự kiến.', '',
-             'Tỷ lệ khôi phục toàn bộ packet là chỉ số chính. Mẫu số chỉ gồm ca đã hoàn tất; ca chưa chạy không là thất bại.',
-             'Baseline: nhúng, lưu/đọc PNG, kiểm tra toàn bộ packet. Cấu hình baseline lỗi nằm riêng trong baselines.csv, không chạy tác động.',
-             'image_success_mean: trung bình tỷ lệ đúng của từng ảnh; image_success_std: độ lệch chuẩn mẫu, dưới 2 ảnh là NA.',
-             'image_ber_mean: trung bình BER hợp lệ trong từng ảnh, rồi trung bình giữa các ảnh có BER. LENGTH hoặc độ dài khác: BER NA.',
-             'Mẫu số 0 là NA. Ảnh không có BER hợp lệ không nhận BER=0. Luôn đọc số ca/ảnh BER NA để nhận biết lệch chọn lọc.',
-             'scope=common: chỉ ảnh baseline hợp lệ cả PVD/DWT tại cùng payload; các cột baseline vẫn đếm toàn bộ tập dự kiến.',
-             'Không gộp payload hay mức tác động. Resize/crop không căn chỉnh. Không lưu ảnh sau tác động.', '',
-             '| Tập | Method | Bytes | Attack | Parameter | Ca | Đúng | TB theo ảnh | SD | BER TB theo ảnh | BER NA |',
-             '|---|---|---|---|---|---|---|---|---|---|---|']
-    for r in summary:
-        lines.append('| ' + ' | '.join('NA' if r[k] is None else str(r[k]) for k in
-                     ('scope', 'method', 'payload_bytes', 'attack', 'attack_parameter', 'completed_cases',
-                      'success_cases', 'image_success_mean', 'image_success_std', 'image_ber_mean', 'ber_na_cases')) + ' |')
-    if export_details:
-        (folder / 'summary.md').write_text('\n'.join(lines), encoding='utf-8')
     return {'run_id': run_id, 'status': status, 'output_dir': str(folder), 'counts': counts,
-            'completed_cases': len(rows), 'summary': summary, 'baselines': baselines, 'rows': rows,
-            'details_saved': export_details}
+            'completed_cases': len(rows), 'summary': summary, 'baselines': baselines, 'rows': rows}

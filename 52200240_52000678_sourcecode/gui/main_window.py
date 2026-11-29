@@ -24,7 +24,7 @@ class MainWindow(tk.Tk):
         self.service = service if service is not None else StegoService()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='stego')
         self.busy = False
-        self.status = tk.StringVar(value='Sẵn sàng')
+        self.status = tk.StringVar()
         self._style()
         header = ttk.Frame(self, padding=(22, 16))
         header.pack(fill='x')
